@@ -67,6 +67,7 @@ export default function Payouts() {
             <H size={40} color={colors.accent2_800} accessibilityLabel="Solde disponible">{fmt(wallet?.available ?? 0)}</H>
             {!!wallet?.pending && <Txt size={13} color={colors.accent2_800}>+ {fmt(wallet.pending)} en cours : disponibles d'ici quelques jours, le temps que la banque de l'acheteur confirme le paiement.</Txt>}
             {!!wallet?.reserved && <Txt size={13} color={colors.accent2_800}>Dont {fmt(wallet.reserved)} réservés pour un paiement en cours.</Txt>}
+            {!!wallet?.held && <Txt size={13} color={colors.accent2_800}>🔒 + {fmt(wallet.held)} bloqués : l'argent de tes ventes pas encore reçues. Il se débloque dès que l'acheteur confirme la réception.</Txt>}
             <PrimaryButton
               label={busy ? 'Un instant…' : spendable >= 1 ? `Retirer ${fmt(spendable)}` : 'Rien à retirer pour l\'instant'}
               height={52} size={16} onPress={() => void withdraw()} disabledLook={busy || spendable < 1}

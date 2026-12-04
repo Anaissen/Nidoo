@@ -12,23 +12,24 @@ import { TAX_REPORT } from '../../data/legal';
 import { currentUser } from '../../lib/backend';
 import { fmt, fmtInt, plural } from '../../lib/format';
 import { chatForOrder } from '../../lib/messaging';
-import { confirmReception, markShipped, openLabel, refreshTracking, retryLabel, salesThisYear, TRACKING_LABEL } from '../../lib/payments';
+import { cancelLate, cancelSale, confirmReception, LATE_DAYS, markShipped, openLabel, refreshTracking, retryLabel, salesThisYear, TRACKING_LABEL } from '../../lib/payments';
 import { stars, submitReview } from '../../lib/reviews';
 import { RealOrder, useStore } from '../../store/useStore';
 import { colors, fonts, ICON_STROKE } from '../../theme/tokens';
 
 const STEP: Record<RealOrder['status'], number> = { pending: -1, paid: 0, shipped: 1, received: 2, cancelled: -1 };
+const DATE = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long' });
 
 function steps(o: RealOrder, isSale: boolean) {
   if (o.delivery === 'main') return [
     ['Commande payée', 'Paiement protégé par Pimou'],
     ['Rendez-vous', 'Fixez le lieu et l\'heure dans la messagerie'],
-    ['Remis en main propre', isSale ? 'Ton argent arrive dans ton porte-monnaie' : 'Le vendeur reçoit son paiement'],
+    ['Remis en main propre', isSale ? 'Ton argent est débloqué dans ton porte-monnaie' : 'Le vendeur reçoit son paiement'],
   ];
   return [
     ['Commande payée', 'Paiement protégé par Pimou'],
     ['Colis expédié', isSale ? 'Tu as déposé le colis' : 'Le vendeur a déposé le colis'],
-    ['Reçu', isSale ? 'Ton argent arrive dans ton porte-monnaie' : 'Le vendeur reçoit son paiement'],
+    ['Reçu', isSale ? 'Ton argent est débloqué dans ton porte-monnaie' : 'Le vendeur reçoit son paiement'],
   ];
 }
 
@@ -39,6 +40,8 @@ export default function RealOrderScreen() {
   const people = useStore((s) => s.marketSellers);
   const showToast = useStore((s) => s.showToast);
   const [busy, setBusy] = useState(false);
+  // "Annuler" asks once more before refunding.
+  const [confirming, setConfirming] = useState(false);
   const review = useStore((s) => (id ? s.orderReviews[id] : undefined));
   const realOrders = useStore((s) => s.realOrders);
   // Where is the parcel? (Once dropped off, the order moves to "expédiée" by itself.)
@@ -68,6 +71,14 @@ export default function RealOrderScreen() {
 
   const canShip = isSale && o.status === 'paid' && o.delivery !== 'main';
   const canConfirm = !isSale && (o.status === 'shipped' || (o.status === 'paid' && o.delivery === 'main'));
+  // Calling off goes for the whole parcel (one label, one shipping fee).
+  const parcel = realOrders.filter((x) => x.groupId === o.groupId && x.sellerId === o.sellerId && (x.status === 'paid' || x.status === 'shipped'));
+  const open = o.status === 'paid' || o.status === 'shipped';
+  const canCancelSale = isSale && open;
+  // The buyer, once the parcel is 7 days late (never hand to hand: only the seller calls that off).
+  const lateAt = !isSale && o.status === 'paid' && o.delivery !== 'main' && o.paidAt ? new Date(new Date(o.paidAt).getTime() + LATE_DAYS * 86_400_000) : null;
+  const late = !!lateAt && Date.now() >= lateAt.getTime();
+  const backTotal = parcel.reduce((n, x) => n + x.price + x.shipping, 0);
 
   return (
     <Screen contentStyle={{ paddingHorizontal: 20 }}>
@@ -95,7 +106,7 @@ export default function RealOrderScreen() {
         {o.status === 'cancelled' ? (
           <View style={{ padding: 16, borderRadius: 24, backgroundColor: colors.accent100 }}>
             <Txt color={colors.accent800}>
-              {isSale ? 'Cet article avait déjà été vendu : cet acheteur a été remboursé.' : 'Cet article a été vendu juste avant ton paiement. Tu as été remboursé·e en totalité.'}
+              {isSale ? "Vente annulée : l'acheteur a été remboursé." : 'Commande annulée : tu as été remboursé·e en totalité, sur ta carte (sous quelques jours) et dans ton porte-monnaie pour ce que tu avais payé avec.'}
             </Txt>
           </View>
         ) : (
@@ -159,7 +170,10 @@ export default function RealOrderScreen() {
           </View>
         )}
         {isSale && o.status === 'paid' && o.delivery === 'main' && (
-          <Txt size={14} color={colors.neutral800}>Fixe le rendez-vous avec {other?.name ?? "l'acheteur"} dans la messagerie. Il ou elle confirmera la remise dans l'appli, et tu seras payé·e.</Txt>
+          <Txt size={14} color={colors.neutral800}>Fixe le rendez-vous avec {other?.name ?? "l'acheteur"} dans la messagerie. Il ou elle confirmera la remise dans l'appli, et ton argent sera débloqué.</Txt>
+        )}
+        {isSale && open && (
+          <Txt size={13} color={colors.neutral800}>🔒 Tes {fmt(o.price - o.commission)} sont déjà dans ton porte-monnaie, bloqués jusqu'à ce que l'acheteur confirme la réception.</Txt>
         )}
 
         {canShip && (o.shippingOrderId
@@ -172,7 +186,32 @@ export default function RealOrderScreen() {
             disabledLook={busy}
           />
         )}
-        {canConfirm && <Txt size={12} color={colors.neutral700}>Confirme seulement quand tu as l'article entre les mains : c'est ce qui déclenche le paiement du vendeur.</Txt>}
+        {canConfirm && <Txt size={12} color={colors.neutral700}>Confirme seulement quand tu as l'article entre les mains : c'est ce qui débloque le paiement du vendeur.</Txt>}
+        {lateAt && !late && (
+          <Txt size={12} color={colors.neutral700}>Le vendeur a jusqu'au {DATE.format(lateAt)} pour déposer le colis. Passé ce délai, tu pourras annuler ta commande et être remboursé·e.</Txt>
+        )}
+        {(canCancelSale || late) && (confirming ? (
+          <View style={{ padding: 16, borderRadius: 24, backgroundColor: colors.accent100, gap: 10 }}>
+            <Txt weight="semi" color={colors.accent800}>{isSale ? 'Annuler cette vente ?' : 'Annuler ta commande ?'}</Txt>
+            <Txt size={14} color={colors.accent800}>
+              {isSale
+                ? `${other?.name ?? "L'acheteur"} sera remboursé·e tout de suite de ${fmt(backTotal)}${parcel.length > 1 ? `, pour les ${parcel.length} articles de ce colis` : ''}. ${o.status === 'shipped' ? 'Le colis est déjà parti : le remboursement se fait quand même.' : "L'article sera de nouveau en vente."}`
+                : `Tu seras remboursé·e tout de suite de ${fmt(backTotal)}${parcel.length > 1 ? `, pour les ${parcel.length} articles de ce colis` : ''} : sur ta carte (sous quelques jours), et dans ton porte-monnaie pour ce que tu avais payé avec.`}
+            </Txt>
+            <PrimaryButton
+              label={busy ? '…' : isSale ? 'Oui, annuler et rembourser' : 'Oui, annuler et être remboursé·e'} height={48} size={15} disabledLook={busy}
+              onPress={() => { setConfirming(false); void run(() => (isSale ? cancelSale(o.id) : cancelLate(o.id)), isSale ? "Vente annulée : l'acheteur est remboursé." : 'Commande annulée : tu es remboursé·e.'); }}
+            />
+            <OutlineButton label={isSale ? 'Non, garder la vente' : 'Non, attendre encore'} height={44} size={14} onPress={() => setConfirming(false)} />
+          </View>
+        ) : late ? (
+          <View style={{ padding: 16, borderRadius: 24, backgroundColor: colors.accent100, gap: 10 }}>
+            <Txt size={14} color={colors.accent800}>Le colis n'a pas été déposé dans les 7 jours qui ont suivi ton paiement. Tu peux annuler ta commande : tu seras remboursé·e tout de suite, en totalité.</Txt>
+            <OutlineButton label="Annuler et être remboursé·e" height={46} size={15} onPress={() => setConfirming(true)} />
+          </View>
+        ) : (
+          <LinkButton label="Annuler la vente" size={14} color={colors.neutral700} onPress={() => setConfirming(true)} style={{ alignSelf: 'center' }} />
+        ))}
         {canConfirm && (
           <View style={{ padding: 14, borderRadius: 20, backgroundColor: colors.accent100 }}>
             <Reclamation size={13} color={colors.accent800} {...claim} before="Un problème (colis abîmé, article différent de l'annonce, rien reçu) ? Ne confirme pas la réception et écris à " after=" avec des photos : on s'en occupe." />
@@ -180,7 +219,7 @@ export default function RealOrderScreen() {
         )}
         {o.status === 'received' && (
           <View style={{ padding: 16, borderRadius: 24, backgroundColor: colors.accent2_100 }}>
-            <Txt color={colors.accent2_800}>{isSale ? `Bravo pour ta vente ! ${fmt(o.price - o.commission)} sont dans ton porte-monnaie : retire-les vers ton compte bancaire ou garde-les pour tes achats.` : 'Commande terminée. Merci d\'avoir donné une seconde vie à ce vêtement 🌱'}</Txt>
+            <Txt color={colors.accent2_800}>{isSale ? `Bravo pour ta vente ! Tes ${fmt(o.price - o.commission)} sont débloqués dans ton porte-monnaie : retire-les vers ton compte bancaire ou garde-les pour tes achats.` : 'Commande terminée. Merci d\'avoir donné une seconde vie à ce vêtement 🌱'}</Txt>
           </View>
         )}
         {o.status === 'received' && !isSale && <ReviewBox order={o} sellerName={other?.name ?? 'le vendeur'} />}

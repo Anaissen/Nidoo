@@ -1,9 +1,10 @@
 // Pimou payments: Supabase Edge Function talking to Stripe Connect.
 //
-// Money flow ("separate charges and transfers"): the buyer pays Pimou on a Stripe Checkout page,
-// the money stays on Pimou's Stripe balance, and once the buyer confirms reception Pimou transfers
-// the price minus its commission to the seller's Stripe account. Shipping stays with Pimou, which
-// pays the labels.
+// Money flow ("separate charges and transfers"): the buyer pays Pimou on a Stripe Checkout page, and right away
+// Pimou transfers the price minus its commission to the seller's Stripe account (their porte-monnaie), where it stays
+// locked until the buyer confirms reception. Pimou's own Stripe balance thus only holds Pimou's money: the
+// commissions, and the shipping, which pays the labels. Before reception, the seller can call the sale off, and the
+// buyer can once the parcel is 7 days late: the seller's part comes back and the buyer is refunded.
 //
 // Porte-monnaie (supabase/schema-13-porte-monnaie.sql): that Stripe account keeps the money (payouts only on request)
 // until the parent withdraws it to their bank or pays a purchase with it, fully or with a card for the rest.
@@ -173,6 +174,8 @@ const LABEL_CLAIM_MS = 2 * 60_000;
 const CARD_MIN = 50;
 /** A Stripe page stays open 30 minutes: until then, its porte-monnaie part is promised (not withdrawable, not spendable). */
 const WALLET_HOLD_MS = 40 * 60_000;
+/** The seller has this long after the payment to drop the parcel off; then the buyer may call the order off. */
+const LATE_MS = 7 * 24 * 3600_000;
 /** Tracking statuses once the seller has dropped the parcel. */
 const ON_ITS_WAY = ['SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'FAILED_ATTEMPT', 'REACHED_DELIVERY_PICKUP_POINT', 'DELIVERED'];
 
@@ -321,18 +324,60 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
     }
   }
   /**
-   * Take an amount (cents) from a parent's porte-monnaie for a purchase. The money there came from Pimou's transfers
-   * (their sales): Pimou takes part of them back, oldest first. All or nothing.
+   * In cents: the seller's part of sales not received yet. It is in their porte-monnaie since the payment (paySeller),
+   * locked until the buyer confirms reception: neither withdrawable nor spendable. What came from the buyer's card is
+   * pending there as long as that payment is on Pimou's side; what came from the buyer's porte-monnaie is available.
    */
-  async function takeFromWallet(userId: string, amount: number, key: string) {
+  async function heldOf(userId: string) {
+    const { data } = await admin.from('orders').select('price, commission, wallet_amount, charge_id, transfer_id, wallet_transfer_id')
+      .eq('seller_id', userId).in('status', ['paid', 'shipped']);
+    const ready = new Map<string, boolean>();
+    let available = 0, pending = 0;
+    const transfers: string[] = [];
+    for (const o of (data ?? []) as Order[]) {
+      const due = cents(Number(o.price) - Number(o.commission));
+      const fromWallet = Math.min(due, cents(Number(o.wallet_amount ?? 0)));
+      if (o.wallet_transfer_id) { available += fromWallet; transfers.push(o.wallet_transfer_id); }
+      if (!o.transfer_id || o.transfer_id === o.wallet_transfer_id || due - fromWallet <= 0) continue;
+      transfers.push(o.transfer_id);
+      if (o.charge_id && !ready.has(o.charge_id)) ready.set(o.charge_id, await chargeReady(o.charge_id));
+      if (!o.charge_id || ready.get(o.charge_id)) available += due - fromWallet;
+      else pending += due - fromWallet;
+    }
+    return { total: available + pending, available, pending, transfers };
+  }
+  /** Are a card payment's funds available yet? (Its transfers become available in the porte-monnaie the same day.) */
+  async function chargeReady(chargeId: string) {
+    try {
+      const c = await stripe.charges.retrieve(chargeId, { expand: ['balance_transaction'] });
+      const bt = c.balance_transaction as Stripe.BalanceTransaction | string | null;
+      return !bt || typeof bt === 'string' || bt.available_on * 1000 <= Date.now();
+    } catch (e) {
+      // Unknown: counted as available, so the locked money is never taken for usable money.
+      console.error('charge', chargeId, e);
+      return true;
+    }
+  }
+  /** In cents: what a parent can withdraw or spend now (not locked by a sale on its way, not promised to a purchase). */
+  async function spendableOf(userId: string, account: string, exceptSession?: string) {
+    const [{ available }, reserved, held] = await Promise.all([balanceOf(account), reservedOf(userId, exceptSession), heldOf(userId)]);
+    return { spendable: Math.max(0, available - held.available - reserved), held };
+  }
+
+  /**
+   * Take an amount (cents) from a parent's porte-monnaie for a purchase. The money there came from Pimou's transfers
+   * (their sales): Pimou takes part of them back, oldest first, never those of sales still on their way. All or nothing.
+   */
+  async function takeFromWallet(userId: string, amount: number, key: string, session?: string) {
     const acc = await walletAccount(userId);
     if (!acc) throw new Error('no porte-monnaie');
-    const { available } = await balanceOf(acc.stripe_account_id);
-    if (available < amount) throw new Error(`porte-monnaie short: ${available} < ${amount}`);
+    const { spendable, held } = await spendableOf(userId, acc.stripe_account_id, session);
+    if (spendable < amount) throw new Error(`porte-monnaie short: ${spendable} < ${amount}`);
+    const locked = new Set(held.transfers);
     const { data } = await stripe.transfers.list({ destination: acc.stripe_account_id, limit: 100 });
     let taken = 0;
     try {
-      for (const t of [...data].sort((x, y) => x.created - y.created)) {
+      for (const t of [...data].filter((x) => !locked.has(x.id)).sort((x, y) => x.created - y.created)) {
         const room = t.amount - (t.amount_reversed ?? 0);
         if (taken >= amount || room <= 0) continue;
         const take = Math.min(room, amount - taken);
@@ -358,9 +403,14 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
       .eq('user_id', user.id).order('created_at', { ascending: false }).limit(30);
     const movements = ((moves ?? []) as { amount: number | string }[]).map((m) => ({ ...m, amount: Number(m.amount) }));
     const acc = await walletAccount(user.id);
-    if (!acc) return { account: false, ready: false, available: 0, pending: 0, reserved: 0, spendable: 0, movements };
-    const [{ available, pending }, reserved] = await Promise.all([balanceOf(acc.stripe_account_id), reservedOf(user.id)]);
-    return { account: true, ready: acc.ready, available: available / 100, pending: pending / 100, reserved: reserved / 100, spendable: Math.max(0, available - reserved) / 100, movements };
+    if (!acc) return { account: false, ready: false, available: 0, pending: 0, held: 0, reserved: 0, spendable: 0, movements };
+    const [{ available, pending }, reserved, held] = await Promise.all([balanceOf(acc.stripe_account_id), reservedOf(user.id), heldOf(user.id)]);
+    // The money of sales on their way is shown apart: it isn't usable yet.
+    const free = Math.max(0, available - held.available);
+    return {
+      account: true, ready: acc.ready, available: free / 100, pending: Math.max(0, pending - held.pending) / 100, held: held.total / 100,
+      reserved: reserved / 100, spendable: Math.max(0, free - reserved) / 100, movements,
+    };
   }
 
   /** Everything usable goes to the parent's bank account. */
@@ -370,8 +420,8 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
     const a = await stripe.accounts.retrieve(acc.stripe_account_id);
     if (!a.payouts_enabled) throw new Refusal("Termine d'abord la vérification de ton compte de paiement (bouton « Reprendre »).");
     if (!(await keepInWallet(a))) throw new Refusal("Le retrait n'est pas disponible pour le moment : écris à reclamation@pimou.fr.");
-    const [{ available }, reserved] = await Promise.all([balanceOf(acc.stripe_account_id), reservedOf(user.id)]);
-    const amount = available - reserved;
+    // Never the money of sales still on their way: it stays locked until their buyers confirm reception.
+    const { spendable: amount } = await spendableOf(user.id, acc.stripe_account_id);
     if (amount < 100) throw new Refusal(amount > 0 ? 'Il faut au moins 1 € disponible pour faire un retrait.' : "Rien à retirer pour l'instant.");
     const payout = await stripe.payouts.create({ amount, currency: 'eur', metadata: { pimou_user: user.id } },
       { stripeAccount: acc.stripe_account_id, idempotencyKey: `withdraw-${user.id}-${amount}-${Math.floor(Date.now() / 60_000)}` });
@@ -451,8 +501,8 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
     if (body.useWallet === true) {
       const acc = await walletAccount(user.id);
       if (acc) {
-        const [{ available }, reserved] = await Promise.all([balanceOf(acc.stripe_account_id), reservedOf(user.id)]);
-        fromWallet = Math.min(Math.max(0, available - reserved), total);
+        const { spendable } = await spendableOf(user.id, acc.stripe_account_id);
+        fromWallet = Math.min(spendable, total);
         if (fromWallet < total && total - fromWallet < CARD_MIN) fromWallet = Math.max(0, total - CARD_MIN);
       }
     }
@@ -554,7 +604,7 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
       // The porte-monnaie part is taken now. Gone meanwhile (it was promised, so it shouldn't): the purchase is undone.
       if (walletPart > 0) {
         try {
-          await takeFromWallet(o.buyer_id, walletPart, `wallet-${o.id}`);
+          await takeFromWallet(o.buyer_id, walletPart, `wallet-${o.id}`, o.stripe_session_id ?? undefined);
         } catch (e) {
           console.error('porte-monnaie', o.id, e);
           await cancel();
@@ -565,12 +615,20 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
       // Atomic: only one buyer can turn the listing from active to sold.
       const { data: claimed } = await admin.from('listings').update({ status: 'sold' }).eq('id', o.listing_id).eq('status', 'active').select('id');
       if (claimed?.length) {
-        const patch = { status: 'paid' as const, ...paidWith, paid_at: now };
+        const patch: Partial<Order> = { status: 'paid' as const, ...paidWith, paid_at: now };
         await admin.from('orders').update(patch).eq('id', o.id);
+        // The seller's part goes to their porte-monnaie now, locked until reception. If it can't, it goes at reception.
+        try {
+          const sent = await paySeller({ ...o, ...patch } as Order);
+          await admin.from('orders').update(sent).eq('id', o.id);
+          Object.assign(patch, sent);
+        } catch (e) {
+          console.error('pay seller', o.id, e);
+        }
         out.push({ ...o, ...patch });
         const buyer = escapeHtml(await displayName(o.buyer_id));
         await mailTo(o.seller_id, `Tu as vendu « ${o.title} » sur Pimou 🎉`, [
-          `Bonne nouvelle : ${buyer} vient d'acheter <strong>« ${escapeHtml(o.title)} »</strong>. Tu recevras ${euros(Number(o.price) - Number(o.commission))} dès que l'acheteur aura confirmé la réception.`,
+          `Bonne nouvelle : ${buyer} vient d'acheter <strong>« ${escapeHtml(o.title)} »</strong>. ${euros(Number(o.price) - Number(o.commission))} t'attendent dans ton porte-monnaie : ils seront débloqués dès que l'acheteur aura confirmé la réception.`,
           o.delivery === 'main'
             ? 'Fixez ensemble le lieu et l\'heure de la remise en main propre dans la messagerie de Pimou.'
             : boxtal
@@ -628,7 +686,7 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
       await mailTo(o.buyer_id, parcel.length > 1 ? 'Ton colis est en route 📦' : `« ${o.title} » est en route 📦`, [
         `${escapeHtml(await displayName(o.seller_id))} a expédié <strong>${titles}</strong>.`,
         ...(o.tracking_url ? [`Suis ton colis ici : <a href="${escapeHtml(o.tracking_url)}" style="color:#b2622d;">suivi ${o.delivery === 'relais' ? 'Mondial Relay' : 'Colissimo'}</a>.`] : []),
-        'Dès que tu l\'as entre les mains, confirme la réception dans Pimou : c\'est ce qui déclenche le paiement du vendeur.',
+        'Dès que tu l\'as entre les mains, confirme la réception dans Pimou : c\'est ce qui débloque le paiement du vendeur.',
         `Un problème à la réception (colis abîmé, article différent de l'annonce) ? Ne confirme pas et écris à ${claimLink} avec des photos.`,
       ], { label: 'Voir ma commande', url: `${APP_URL}commande/${o.id}` });
     }
@@ -884,34 +942,172 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
     return { rows: [...relais, ...domicile] };
   }
 
-  /** The buyer has the clothes: pay the seller. */
+  /**
+   * The seller's part (price less commission) goes to their porte-monnaie, where it stays locked until the buyer
+   * confirms reception (heldOf): Pimou's own balance then only holds Pimou's money (commission and shipping). What the
+   * buyer paid by card is sent from that payment (available when it is); what they paid from their own porte-monnaie,
+   * from Pimou's balance, where it already is. Only what is missing is sent: nothing twice when a call stopped
+   * half-way, and a part taken back by an interrupted cancellation goes again.
+   */
+  async function paySeller(o: Order) {
+    const acc = await walletAccount(o.seller_id);
+    if (!acc) throw new Error(`no porte-monnaie for ${o.seller_id}`);
+    const due = cents(Number(o.price) - Number(o.commission));
+    const fromWallet = Math.min(due, cents(Number(o.wallet_amount ?? 0)));
+    const { data: earlier } = await stripe.transfers.list({ transfer_group: o.group_id, limit: 100 });
+    const ids: Record<'card' | 'wallet', string | null> = { card: null, wallet: null };
+    for (const [part, amount] of [['card', due - fromWallet], ['wallet', fromWallet]] as const) {
+      // (Transfers made at reception before this change have no part: the card one came from the card payment.)
+      const before = earlier.filter((t) => t.metadata?.pimou_order === o.id && (t.metadata?.pimou_part ?? (t.source_transaction ? 'card' : 'wallet')) === part);
+      const net = before.reduce((n, t) => n + t.amount - (t.amount_reversed ?? 0), 0);
+      if (net >= amount) { ids[part] = before.find((t) => t.amount > (t.amount_reversed ?? 0))?.id ?? null; continue; }
+      const t = await stripe.transfers.create({
+        amount: amount - net, currency: 'eur', destination: acc.stripe_account_id, transfer_group: o.group_id,
+        ...(part === 'card' && o.charge_id ? { source_transaction: o.charge_id } : {}), metadata: { pimou_order: o.id, pimou_part: part },
+      }, { idempotencyKey: `${part === 'card' ? 'release' : 'release-wallet'}-${o.id}${before.length ? `-${before.length}` : ''}` });
+      ids[part] = t.id;
+    }
+    return { transfer_id: ids.card ?? ids.wallet, wallet_transfer_id: ids.wallet };
+  }
+
+  /** The buyer has the clothes: the seller's money, locked in their porte-monnaie since the payment, is theirs. */
   async function confirmReception(user: User, orderId: unknown) {
     const o = await orderFor(user, orderId, 'buyer');
     if (o.status === 'received') return { order: o };
     if (o.status !== 'paid' && o.status !== 'shipped') throw new Refusal("Cette commande n'est pas encore payée");
     if (o.delivery !== 'main' && o.status !== 'shipped') throw new Refusal("Le vendeur n'a pas encore expédié le colis");
-    const { data: acc } = await admin.from('payout_accounts').select('stripe_account_id').eq('user_id', o.seller_id).single();
-    // The seller's money goes to their porte-monnaie. What the buyer paid by card is sent from that payment (available
-    // when it is); what they paid from their own porte-monnaie, from Pimou's balance, where it already is.
     const due = cents(Number(o.price) - Number(o.commission));
-    const fromWallet = Math.min(due, cents(Number(o.wallet_amount ?? 0)));
-    const send = (amount: number, key: string, source: string | null) => stripe.transfers.create({
-      amount, currency: 'eur', destination: acc!.stripe_account_id, transfer_group: o.group_id,
-      ...(source ? { source_transaction: source } : {}), metadata: { pimou_order: o.id },
-    }, { idempotencyKey: key });
-    const byCard = due - fromWallet > 0 ? await send(due - fromWallet, `release-${o.id}`, o.charge_id) : null;
-    const byWallet = fromWallet > 0 ? await send(fromWallet, `release-wallet-${o.id}`, null) : null;
-    const patch = {
-      status: 'received' as const, transfer_id: byCard?.id ?? byWallet?.id ?? null, received_at: new Date().toISOString(),
-      ...(byWallet ? { wallet_transfer_id: byWallet.id } : {}),
-    };
-    await admin.from('orders').update(patch).eq('id', o.id);
-    await movement(o.seller_id, due / 100, 'sale', `Vente « ${o.title} »`, o.id, byCard?.id ?? byWallet?.id);
-    await mailTo(o.seller_id, 'Ton argent est dans ton porte-monnaie 💶', [
+    // Normally already there since the payment. Paid before that was the rule, or sending it failed then: it goes now.
+    const sent = await paySeller(o);
+    // Only one call turns it into a reception (the buyer may tap twice).
+    const patch = { status: 'received' as const, ...sent, received_at: new Date().toISOString() };
+    const { data: mine } = await admin.from('orders').update(patch).eq('id', o.id).in('status', ['paid', 'shipped']).select('id');
+    if (!mine?.length) {
+      const { data: now } = await admin.from('orders').select('*').eq('id', o.id).single();
+      if ((now as Order | null)?.status === 'received') return { order: now as Order };
+      throw new Refusal("Cette commande a été annulée : l'acheteur a été remboursé.");
+    }
+    await movement(o.seller_id, due / 100, 'sale', `Vente « ${o.title} »`, o.id, sent.transfer_id ?? sent.wallet_transfer_id);
+    await mailTo(o.seller_id, 'Ton argent est débloqué 💶', [
       `${escapeHtml(await displayName(o.buyer_id))} a bien reçu <strong>« ${escapeHtml(o.title)} »</strong>.`,
-      `${euros(due / 100)} sont dans ton porte-monnaie Pimou. Tu peux les retirer vers ton compte bancaire quand tu veux, ou t'en servir pour tes achats sur Pimou. S'ils sont encore « en cours », ils seront disponibles d'ici quelques jours.`,
+      `Les ${euros(due / 100)} de cette vente sont débloqués dans ton porte-monnaie Pimou. Tu peux les retirer vers ton compte bancaire quand tu veux, ou t'en servir pour tes achats sur Pimou. S'ils sont encore « en cours », ils seront disponibles d'ici quelques jours.`,
     ], { label: 'Voir mon porte-monnaie', url: `${APP_URL}payouts` });
     return { order: { ...o, ...patch } };
+  }
+
+  // ── Calling an order off before reception ─────────────────────────────────────────────
+
+  /**
+   * Before reception, an order can be called off: the seller can't send it, or it wasn't dropped off within 7 days of
+   * the payment. The whole parcel goes (one label, one shipping fee): the seller's locked part comes back from their
+   * porte-monnaie, the buyer gets everything back (the card part to the card, the porte-monnaie part to the
+   * porte-monnaie), and an unused label is cancelled. Returns the orders called off and what went back where (cents).
+   */
+  async function refundParcel(parcel: Order[], by: 'seller' | 'buyer') {
+    const done: Order[] = [];
+    let toCard = 0, toWallet = 0;
+    for (const o of parcel) {
+      // Only one call calls an order off, and never once it's received.
+      const { data: mine } = await admin.from('orders').update({ status: 'cancelled' }).eq('id', o.id).in('status', ['paid', 'shipped']).select('id');
+      if (!mine?.length) continue;
+      try {
+        // 1. The seller's part comes back from their porte-monnaie, where it was locked.
+        for (const id of new Set([o.transfer_id, o.wallet_transfer_id].filter(Boolean) as string[])) {
+          const t = await stripe.transfers.retrieve(id);
+          const left = t.amount - (t.amount_reversed ?? 0);
+          if (left > 0) await stripe.transfers.createReversal(id, { amount: left, metadata: { pimou_order: o.id } }, { idempotencyKey: `cancel-${o.id}-${id}` });
+        }
+        // 2. The buyer gets everything back (what an interrupted earlier try already gave back isn't given twice).
+        const walletPart = cents(Number(o.wallet_amount ?? 0));
+        const cardPart = cents(Number(o.price) + Number(o.shipping)) - walletPart;
+        if (cardPart > 0 && o.payment_intent) {
+          const { data: refunds } = await stripe.refunds.list({ payment_intent: o.payment_intent, limit: 100 });
+          const already = refunds.filter((r) => r.metadata?.pimou_order === o.id && r.metadata?.pimou_cancel && !['failed', 'canceled'].includes(r.status ?? ''))
+            .reduce((n, r) => n + r.amount, 0);
+          if (cardPart > already) {
+            await stripe.refunds.create({ payment_intent: o.payment_intent, amount: cardPart - already, metadata: { pimou_order: o.id, pimou_cancel: by } }, { idempotencyKey: `cancel-refund-${o.id}-${already}` });
+          }
+          toCard += cardPart;
+        }
+        if (walletPart > 0) {
+          const back = await walletAccount(o.buyer_id);
+          const { data: given } = back ? await stripe.transfers.list({ destination: back.stripe_account_id, limit: 100 }) : { data: [] };
+          if (!given.some((t) => t.metadata?.pimou === `cancel-wallet-${o.id}`)) {
+            await giveToWallet(o.buyer_id, walletPart, `cancel-wallet-${o.id}`);
+            await movement(o.buyer_id, walletPart / 100, 'refund', `Remboursement « ${o.title} » (commande annulée)`, o.id);
+          }
+          toWallet += walletPart;
+        }
+      } catch (e) {
+        // Nothing is lost: the order stays open and can be called off again (each step is done once).
+        console.error('cancel', o.id, e);
+        await admin.from('orders').update({ status: o.status }).eq('id', o.id).eq('status', 'cancelled');
+        throw e;
+      }
+      // 3. Called off by the seller before sending it: the article is for sale again. Never sent, or already on its way: off the feed.
+      if (o.listing_id) await admin.from('listings').update({ status: by === 'seller' && o.status === 'paid' ? 'active' : 'removed' }).eq('id', o.listing_id).eq('status', 'sold');
+      done.push({ ...o, status: 'cancelled' });
+    }
+    // A label never dropped off is cancelled: Boxtal doesn't bill it.
+    const label = parcel.find((o) => o.shipping_order_id)?.shipping_order_id;
+    if (done.length && label && boxtal?.del && parcel.every((o) => o.status === 'paid')) {
+      await boxtal.del(`/shipping/v3.1/shipping-order/${label}`).catch((e: unknown) => console.error('label cancel', label, e));
+    }
+    return { done, toCard, toWallet };
+  }
+
+  /** "Rembourser l'acheteur" in the e-mails: where the money went back. */
+  const refundWords = (toCard: number, toWallet: number) => [
+    toCard ? `${euros(toCard / 100)} sur ta carte (sous quelques jours)` : '',
+    toWallet ? `${euros(toWallet / 100)} dans ton porte-monnaie Pimou` : '',
+  ].filter(Boolean).join(' et ');
+
+  /** The seller calls a sale off (can't send it, the buyer asked…): the buyer is refunded at once. */
+  async function cancelSale(user: User, orderId: unknown) {
+    const o = await orderFor(user, orderId, 'seller');
+    if (o.status !== 'paid' && o.status !== 'shipped') {
+      throw new Refusal(o.status === 'received' ? "L'acheteur a confirmé la réception : la vente est définitive." : "Cette vente n'est plus en cours.");
+    }
+    const parcel = (await parcelOf(o)).filter((x) => x.status === 'paid' || x.status === 'shipped');
+    const { done, toCard, toWallet } = await refundParcel(parcel, 'seller');
+    if (done.length) {
+      const titles = done.map((x) => `« ${escapeHtml(x.title)} »`).join(', ');
+      await mailTo(o.buyer_id, 'Ta commande a été annulée', [
+        `${escapeHtml(await displayName(o.seller_id))} a annulé la vente de <strong>${titles}</strong>.`,
+        `Tu es remboursé·e en totalité : ${refundWords(toCard, toWallet)}.`,
+      ], { label: 'Voir ma commande', url: `${APP_URL}commande/${o.id}` });
+    }
+    return { orders: done };
+  }
+
+  /** Not dropped off 7 days after the payment: the buyer may call the order off and is refunded at once. */
+  async function cancelLate(user: User, orderId: unknown) {
+    const o = await orderFor(user, orderId, 'buyer');
+    if (o.delivery === 'main') throw new Refusal("Pour une remise en main propre, vois avec le vendeur dans la messagerie : c'est lui qui peut annuler la vente.");
+    if (o.status !== 'paid') {
+      throw new Refusal(o.status === 'shipped' ? "Le colis est en route : attends-le. En cas de souci, écris à reclamation@pimou.fr." : "Cette commande ne peut plus être annulée.");
+    }
+    const since = new Date(o.paid_at ?? o.created_at ?? Date.now()).getTime();
+    if (Date.now() - since < LATE_MS) {
+      const day = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', timeZone: 'Europe/Paris' }).format(new Date(since + LATE_MS));
+      throw new Refusal(`Le vendeur a 7 jours pour déposer le colis : tu pourras annuler à partir du ${day} s'il ne l'a pas fait.`);
+    }
+    // Dropped off at the last minute? The carrier says so.
+    const parcel = boxtal ? await refreshTracking(await parcelOf(o)) : await parcelOf(o);
+    if (parcel.some((x) => x.status === 'shipped')) throw new Refusal('Le colis vient d\'être déposé : il est en route !');
+    const { done, toCard, toWallet } = await refundParcel(parcel.filter((x) => x.status === 'paid'), 'buyer');
+    if (done.length) {
+      const titles = done.map((x) => `« ${escapeHtml(x.title)} »`).join(', ');
+      await mailTo(o.buyer_id, 'Commande annulée et remboursée', [
+        `Ta commande de <strong>${titles}</strong> est annulée : le colis n'avait pas été déposé 7 jours après ton paiement.`,
+        `Tu es remboursé·e en totalité : ${refundWords(toCard, toWallet)}.`,
+      ], { label: 'Voir ma commande', url: `${APP_URL}commande/${o.id}` });
+      await mailTo(o.seller_id, 'Commande annulée : colis non déposé', [
+        `${escapeHtml(await displayName(o.buyer_id))} a annulé sa commande de <strong>${titles}</strong> : le colis n'avait pas été déposé 7 jours après le paiement. L'acheteur a été remboursé.`,
+        "L'annonce est retirée du fil. Si l'article est toujours disponible, tu peux le remettre en vente.",
+      ], { label: 'Voir ma vente', url: `${APP_URL}commande/${o.id}` });
+    }
+    return { orders: done };
   }
 
   // ── Closing an account ─────────────────────────────────────────────────────────────────
@@ -1038,6 +1234,10 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
           return reply(await markShipped(user, body.orderId));
         case 'confirm-reception':
           return reply(await confirmReception(user, body.orderId));
+        case 'cancel-sale':
+          return reply(await cancelSale(user, body.orderId));
+        case 'cancel-late':
+          return reply(await cancelLate(user, body.orderId));
         case 'delete-account':
           try {
             return reply(await deleteAccount(user));
@@ -1064,7 +1264,8 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
           : `Boxtal (test) : erreur ${e.status} ${JSON.stringify(e.body ?? '').slice(0, 300)}` }, 500);
       }
       const what = action === 'parcel-points' ? 'La recherche de points relais' : action === 'label' || action === 'tracking' ? 'La demande au transporteur'
-        : action === 'price-check' ? 'La vérification des prix' : action === 'wallet' || action === 'withdraw' ? 'Le porte-monnaie' : 'Le paiement';
+        : action === 'price-check' ? 'La vérification des prix' : action === 'wallet' || action === 'withdraw' ? 'Le porte-monnaie'
+        : action === 'cancel-sale' || action === 'cancel-late' ? "L'annulation" : 'Le paiement';
       return reply({ error: `${what} n'a pas pu aboutir, réessaie dans un instant.` }, 500);
     }
   };

@@ -5,7 +5,7 @@ import { DEFAULT_COMMISSION } from './catalog';
 /** Who publishes Pimou. An empty value shows "[à compléter]" on the pages. */
 export const LEGAL = {
   /** Shown on the pages. Change it with TERMS_VERSION when the texts change in a way that matters. */
-  updated: '16 novembre 2026',
+  updated: '3 décembre 2026',
   /** Date of the last change to the mentions légales alone (publisher, hosts…). */
   noticeUpdated: '14 novembre 2026',
   /** An entreprise individuelle shows "EI" next to the name (required since May 2022). */
@@ -30,7 +30,7 @@ export const LEGAL = {
  * Version recorded each time a parent accepts the CGU and the privacy policy (supabase/schema-8-cgu.sql).
  * A new value asks every parent to accept again at their next visit.
  */
-export const TERMS_VERSION = '2026-11-16b';
+export const TERMS_VERSION = '2026-12-03';
 
 /** Above this, in a calendar year, the platform reports the seller's sales to the tax office (DAC7). */
 export const TAX_REPORT = { sales: 30, amount: 2000 };
@@ -92,14 +92,15 @@ const cgu = (): LegalDoc => ({
       "Pour une remise en main propre, les deux parents fixent le rendez-vous dans la messagerie, dans un lieu public.",
     ] },
     { title: '8. Réception et protection acheteur', body: [
-      "L'argent reste bloqué chez Stripe jusqu'à ce que l'acheteur confirme dans l'appli avoir bien reçu l'article. Il est alors versé dans le porte-monnaie du vendeur. L'acheteur ne confirme que lorsqu'il a vérifié l'article : une fois la réception confirmée, la vente est définitive.",
+      "Dès le paiement, la part du vendeur (le prix moins la commission) est versée dans son porte-monnaie, mais elle y reste bloquée jusqu'à ce que l'acheteur confirme dans l'appli avoir bien reçu l'article : le vendeur ne peut ni la retirer, ni s'en servir avant. L'acheteur ne confirme que lorsqu'il a vérifié l'article : une fois la réception confirmée, la vente est définitive.",
       `Un problème (colis jamais arrivé, article très différent de l'annonce) ? Ne confirme pas la réception et écris-nous à ${LEGAL.email} avec des photos. Pimou étudie la situation avec les deux parents et décide, selon les éléments fournis, de rembourser l'acheteur (après retour de l'article si besoin) ou de payer le vendeur.`,
-      "Si le vendeur n'a pas expédié l'article 7 jours après le paiement, l'acheteur peut demander l'annulation et le remboursement. Si l'acheteur ne confirme pas la réception et ne signale aucun problème 14 jours après l'expédition, Pimou peut confirmer la réception à sa place et payer le vendeur.",
+      "Tant que la réception n'est pas confirmée, le vendeur peut annuler la vente depuis l'appli. Si le colis n'a pas été déposé 7 jours après le paiement, l'acheteur peut annuler lui-même sa commande depuis l'appli. Dans les deux cas, l'acheteur est remboursé automatiquement et en totalité (sur sa carte pour ce qu'il a payé par carte, dans son porte-monnaie pour ce qu'il a payé avec), et la part bloquée du vendeur est reprise.",
+      "Si l'acheteur ne confirme pas la réception et ne signale aucun problème 14 jours après l'expédition, Pimou peut confirmer la réception à sa place, ce qui débloque l'argent du vendeur.",
     ] },
     { title: '9. Commission et porte-monnaie', body: [
       `Publier une annonce est gratuit. Quand un article est vendu, Pimou prend une commission de ${DEFAULT_COMMISSION} % du prix de vente (frais de livraison non compris). Elle est retenue sur la somme versée au vendeur. Le montant que tu recevras est affiché avant que tu publies ton annonce. Les frais de livraison payés par l'acheteur servent à payer le bordereau : ils ne sont pas versés au vendeur.`,
-      "Pour vendre, le parent active son porte-monnaie : Stripe lui demande son identité et son IBAN, comme la loi l'impose, et lui fait accepter ses propres conditions (le Contrat de compte connecté Stripe, stripe.com/legal/connect-account). L'argent de ses ventes y arrive dès que l'acheteur confirme la réception. Il est conservé par Stripe, sur un compte de paiement au nom du parent, et non par Pimou.",
-      "Le parent peut retirer l'argent disponible vers son compte bancaire à tout moment, à partir de 1 € (il arrive en quelques jours ouvrés), ou s'en servir pour payer ses achats sur Pimou, en tout ou en partie. L'argent d'une vente devient disponible quelques jours après le paiement de l'acheteur, le temps que sa banque le confirme.",
+      "Pour vendre, le parent active son porte-monnaie : Stripe lui demande son identité et son IBAN, comme la loi l'impose, et lui fait accepter ses propres conditions (le Contrat de compte connecté Stripe, stripe.com/legal/connect-account). L'argent de ses ventes y arrive dès le paiement de l'acheteur, bloqué jusqu'à la réception (voir l'article 8). Il est conservé par Stripe, sur un compte de paiement au nom du parent, et non par Pimou.",
+      "Le parent peut retirer l'argent disponible vers son compte bancaire à tout moment, à partir de 1 € (il arrive en quelques jours ouvrés), ou s'en servir pour payer ses achats sur Pimou, en tout ou en partie. L'argent d'une vente devient disponible une fois la réception confirmée, et au plus tôt quelques jours après le paiement de l'acheteur, le temps que sa banque le confirme.",
       "Si l'argent reste longtemps sans être retiré, Stripe peut le verser automatiquement sur le compte bancaire du parent, selon ses propres règles. Avant de supprimer son compte, le parent retire l'argent de son porte-monnaie.",
       "La commission correspond à un service entièrement fourni au moment de la vente : tu acceptes qu'il soit exécuté tout de suite, et tu ne peux donc plus te rétracter sur cette commission une fois la vente faite (article L221-28 du Code de la consommation).",
     ] },

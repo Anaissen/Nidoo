@@ -24,7 +24,7 @@ const toOrder = (r: OrderRow): RealOrder => ({
   id: r.id, groupId: r.group_id, listingId: r.listing_id, buyerId: r.buyer_id, sellerId: r.seller_id, title: r.title, photo: r.photo,
   price: Number(r.price), shipping: Number(r.shipping), commission: Number(r.commission), delivery: r.delivery, address: r.address,
   // Paid then given back (sold to someone else meanwhile): paid by card, or from the porte-monnaie (no card payment then).
-  status: r.status, refunded: r.status === 'cancelled' && (!!r.payment_intent || !!r.paid_at), createdAt: r.created_at,
+  status: r.status, refunded: r.status === 'cancelled' && (!!r.payment_intent || !!r.paid_at), createdAt: r.created_at, paidAt: r.paid_at ?? null,
   relay: r.relay ?? null, shippingOrderId: r.shipping_order_id ?? null, trackingStatus: r.tracking_status ?? null, trackingUrl: r.tracking_url ?? null, labelError: r.label_error ?? null,
 });
 
@@ -94,7 +94,9 @@ function announce(orders: RealOrder[]) {
       if (known[o.id] === o.status) continue;
       if (o.sellerId === me && o.status === 'paid') s.showToast(`🎉 Vendu ! ${name(o.buyerId)} a acheté « ${o.title} »`);
       else if (o.buyerId === me && o.status === 'shipped') s.showToast(`📦 « ${o.title} » est en route !`);
-      else if (o.sellerId === me && o.status === 'received') s.showToast(`💶 ${name(o.buyerId)} a bien reçu « ${o.title} » : ton argent est en route`);
+      else if (o.sellerId === me && o.status === 'received') s.showToast(`💶 ${name(o.buyerId)} a bien reçu « ${o.title} » : ton argent est débloqué`);
+      // Called off by the other side (the seller, or the buyer after 7 days without a parcel).
+      else if (o.status === 'cancelled' && known[o.id]) s.showToast(o.buyerId === me ? `↩️ « ${o.title} » : commande annulée, tu es remboursé·e` : `↩️ « ${o.title} » : vente annulée, l'acheteur est remboursé`);
     }
   }
   known = Object.fromEntries(orders.map((o) => [o.id, o.status]));
@@ -286,6 +288,24 @@ export async function deleteAccount() {
   return null;
 }
 export const confirmReception = (orderId: string) => act('confirm-reception', orderId);
+
+/**
+ * Call an order off before reception (the whole parcel): the seller can, and the buyer once the parcel is 7 days late.
+ * The buyer is refunded at once. Returns an error to show, or null.
+ */
+async function callOff(action: 'cancel-sale' | 'cancel-late', orderId: string) {
+  const r = await call<{ orders: OrderRow[] }>(action, { orderId });
+  if (r.error) return r.error;
+  await loadOrders();
+  void loadWallet();
+  // The article is for sale again (called off by the seller), or off the feed.
+  void loadMarket();
+  return null;
+}
+export const cancelSale = (orderId: string) => callOff('cancel-sale', orderId);
+export const cancelLate = (orderId: string) => callOff('cancel-late', orderId);
+/** The seller has this long after the payment to drop the parcel off (same as the payments function). */
+export const LATE_DAYS = 7;
 
 /** One line of the price check: what Boxtal charges for a parcel bracket, and what Pimou makes on it. */
 export type PriceRow = {

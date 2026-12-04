@@ -30,12 +30,13 @@ export function useNotifications(): Notice[] {
       const r = reviews[o.id];
       return [
         ...(r ? [{ init: '⭐', bg: colors.accent100, text: `${who(o.buyerId)} t'a laissé ${r.rating} étoile${r.rating > 1 ? 's' : ''} pour « ${o.title} »${r.comment ? ` : « ${r.comment.slice(0, 80)} »` : ''}`, when, unread: false, open }] : []),
-        { init: '💶', bg: colors.accent2_200, text: `${who(o.buyerId)} a bien reçu « ${o.title} » : ton argent est dans ton porte-monnaie.`, when, unread: false, open },
+        { init: '💶', bg: colors.accent2_200, text: `${who(o.buyerId)} a bien reçu « ${o.title} » : ton argent est débloqué dans ton porte-monnaie.`, when, unread: false, open },
       ];
     }
     if (o.buyerId === me && o.status === 'received' && !reviews[o.id]) return [{ init: '⭐', bg: colors.accent100, text: `Comment s'est passé ton achat « ${o.title} » ? Laisse un avis à ${who(o.sellerId)}.`, when, unread: true, open }];
     if (o.buyerId === me && o.status === 'shipped') return [{ init: '📦', bg: colors.accent200, text: `« ${o.title} » est en route ! Confirme la réception dès que tu l'as.`, when, unread: true, open }];
-    if (o.buyerId === me && o.status === 'cancelled') return [{ init: '↩', bg: colors.neutral300, text: `« ${o.title} » a été vendu juste avant ton paiement : tu as été remboursé·e.`, when, unread: false, open }];
+    if (o.buyerId === me && o.status === 'cancelled') return [{ init: '↩', bg: colors.neutral300, text: `Commande « ${o.title} » annulée : tu as été remboursé·e.`, when, unread: false, open }];
+    if (o.sellerId === me && o.status === 'cancelled') return [{ init: '↩', bg: colors.neutral300, text: `Vente « ${o.title} » annulée : l'acheteur a été remboursé.`, when, unread: false, open }];
     return [];
   });
   const grow = kids.flatMap((k): Notice[] => {

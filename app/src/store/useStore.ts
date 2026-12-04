@@ -25,7 +25,7 @@ export type Offer = { amount: number; status: 'pending' | 'countered' | 'accepte
 export type RealOrder = {
   id: string; groupId: string; listingId: number | null; buyerId: string; sellerId: string; title: string; photo: string | null;
   price: number; shipping: number; commission: number; delivery: DeliveryId; address: string;
-  status: 'pending' | 'paid' | 'shipped' | 'received' | 'cancelled'; refunded: boolean; createdAt: string;
+  status: 'pending' | 'paid' | 'shipped' | 'received' | 'cancelled'; refunded: boolean; createdAt: string; paidAt: string | null;
   /** The Boxtal label and where the parcel is (src/lib/payments.ts). */
   relay: Relay | null; shippingOrderId: string | null; trackingStatus: string | null; trackingUrl: string | null; labelError: string | null;
 };
@@ -36,10 +36,11 @@ export type Relay = { code: string; name: string; street: string; zip: string; c
 export type WalletMove = { amount: number; kind: 'sale' | 'purchase' | 'refund' | 'withdrawal'; label: string; order_id: string | null; created_at: string };
 /**
  * The porte-monnaie, in euros: the balance of the parent's own Stripe account (src/lib/payments.ts).
- * available: usable now; pending: on its way (a few days); reserved: promised to a card payment in progress;
+ * available: usable now; pending: on its way (a few days); held: the money of sales not received yet, there but
+ * locked until their buyers confirm reception; reserved: promised to a card payment in progress;
  * spendable: what can be withdrawn or spent now. account: false until the parent has opened one (to sell).
  */
-export type Wallet = { account: boolean; ready: boolean; available: number; pending: number; reserved: number; spendable: number; movements: WalletMove[] };
+export type Wallet = { account: boolean; ready: boolean; available: number; pending: number; held: number; reserved: number; spendable: number; movements: WalletMove[] };
 
 /** A conversation on the server (src/lib/messaging.ts), as shown in the app. */
 export type Chat = { sid: string; pid: number; when: string; unread: boolean; msgs: Msg[]; remote: { convId: string; role: 'buyer' | 'seller' } };
