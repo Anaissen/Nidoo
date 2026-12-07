@@ -29,13 +29,25 @@ const toOrder = (r: OrderRow): RealOrder => ({
 });
 
 /** Call the Edge Function. Returns its answer, or { error } with a message to show. */
-async function call<T>(action: string, body: Record<string, unknown> = {}): Promise<T & { error?: string }> {
+async function call<T>(action: string, body: Record<string, unknown> = {}, again = false): Promise<T & { error?: string }> {
+  type Answer = T & { error?: string };
   const { data, error } = await supabase.functions.invoke('payments', { body: { action, ...body } });
-  if (!error) return data as T & { error?: string };
-  // The function answers refusals with { error: "message in French" }.
+  if (!error) return data as Answer;
   const ctx = (error as { context?: Response }).context;
+  // "Connecte-toi" from the server while the app shows the parent logged in: the session went stale (page left open
+  // a long time, another tab…). A fresh one, and once more; if there is none any more, say so and open the login page.
+  if (ctx?.status === 401 && !again) {
+    const { data: fresh, error: refreshError } = await supabase.auth.refreshSession();
+    if (fresh.session) return call<T>(action, body, true);
+    if (refreshError && /fetch|network/i.test(refreshError.message)) return { error: 'Pas de connexion internet. Réessaie dans un instant.' } as Answer;
+    await signOut();
+    router.navigate('/login');
+    return { error: 'Ta session a expiré : reconnecte-toi.' } as Answer;
+  }
+  if (ctx?.status === 401) return { error: "Le serveur n'arrive pas à reconnaître ton compte. Réessaie dans un instant ; si ça continue, écris à reclamation@pimou.fr." } as Answer;
+  // The function answers refusals with { error: "message in French" }.
   const msg = await ctx?.json?.().then((j: { error?: string }) => j?.error).catch(() => undefined);
-  return { error: msg ?? (/fetch|network/i.test(error.message) ? 'Pas de connexion internet. Réessaie dans un instant.' : "Le paiement n'est pas disponible pour le moment.") } as T & { error?: string };
+  return { error: msg ?? (/fetch|network/i.test(error.message) ? 'Pas de connexion internet. Réessaie dans un instant.' : "Le paiement n'est pas disponible pour le moment.") } as Answer;
 }
 
 // ── Orders ──────────────────────────────────────────────────────────────────────────────
