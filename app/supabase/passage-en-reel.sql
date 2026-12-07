@@ -5,6 +5,9 @@
 -- leurs comptes Stripe de test (chaque vendeur réactive son porte-monnaie avec sa vraie pièce d'identité et son vrai
 -- IBAN), les coûts des bordereaux de test, les conversations et les offres, les annonces de test et les paniers.
 -- Restent : les comptes, les profils, les passeports des enfants et les acceptations des CGU.
+--
+-- Les photos des annonces sont des fichiers, que ce script ne peut pas effacer : juste avant, vide le bucket « photos »
+-- (Supabase → Storage → photos → « … » → Empty bucket).
 
 begin;
 
