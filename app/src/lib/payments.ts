@@ -326,3 +326,11 @@ export type PriceRow = {
 };
 /** Boxtal's real prices for every bracket (test server only, see the page /verifier-tarifs). */
 export const checkPrices = () => call<{ rows: PriceRow[] }>('price-check');
+
+/** One carrier for one parcel (0,5, 1 or 2 kg): Boxtal's price, and what the buyer would pay with it. */
+export type CarrierRow = {
+  carrier: string; code: string; kind: 'relais' | 'domicile'; kg: number;
+  boxtalHt?: number; boxtalTtc?: number; price?: number; error?: string;
+};
+/** The other carriers Boxtal offers, next to Mondial Relay and Colissimo (test server only). */
+export const compareCarriers = () => call<{ rows: CarrierRow[] }>('carrier-compare');

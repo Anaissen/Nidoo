@@ -943,6 +943,94 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
   }
 
   /**
+   * Other carriers Boxtal may offer, to compare with Mondial Relay and Colissimo. Not every code is confirmed by Boxtal's
+   * documentation: one Boxtal doesn't know just shows as unavailable.
+   */
+  const CARRIERS = [
+    { code: 'MONR-CpourToi', name: 'Mondial Relay' },
+    { code: 'SOGP-RelaisColis', name: 'Relais Colis' },
+    { code: 'CHRP-ChronoRelais', name: 'Chronopost Relais' },
+    { code: 'CHRP-Chrono2ShopDirect', name: 'Chronopost Shop2Shop' },
+    { code: 'UPSE-StandardAP', name: 'UPS Access Point' },
+    { code: 'UPSE-StandardAccessPoint', name: 'UPS Access Point' },
+    { code: 'COPR-CoprRelaisRelaisNat', name: 'Colis Privé' },
+    { code: 'POFR-ColissimoAccess', name: 'Colissimo' },
+    { code: 'COPR-CoprRelaisDomicileNat', name: 'Colis Privé' },
+    { code: 'UPSE-Standard', name: 'UPS' },
+  ];
+  /** What the buyer would pay with a label costing this much (VAT included): Stripe's share added, rounded up to x,x9. */
+  const pimouPrice = (ttc: number) => round2(Math.ceil((ttc * 1.02 + 0.25 - 0.09) * 10 - 1e-6) / 10 + 0.09);
+
+  /**
+   * The price of each carrier for the three usual parcels (0,5, 1 and 2 kg), and what the buyer would pay with it
+   * (the page /verifier-tarifs). Test server only, like the price check: each label is ordered, then cancelled.
+   */
+  async function compareCarriers(user: User) {
+    if (!boxtal) throw new Refusal('Les bordereaux ne sont pas encore activés : il manque les clés Boxtal.');
+    if (!boxtal.test) throw new Refusal('Seulement en mode test : en réel, chaque bordereau commandé serait payé.');
+    const me = await contactOf(user.id);
+    const phone = mobile(me.phone);
+    if (!phone || !me.street?.trim() || !/^\d{5}$/.test(me.zip ?? '') || !me.city?.trim()) {
+      throw new Refusal('Ajoute ton adresse complète et ton numéro de portable dans « Mes informations », puis réessaie.');
+    }
+    const contact = { firstName: me.first_name || '-', lastName: me.last_name || '-', email: me.email, phone };
+    const location = { street: me.street.trim(), postalCode: me.zip, city: me.city.trim(), countryIsoCode: 'FR' };
+    const content = { id: await contentId(), description: "Vêtements d'enfants d'occasion" };
+    const near = async (code: string, operationType: 'ARRIVAL' | 'DEPARTURE') => {
+      try {
+        const res = await boxtal!.get('/shipping/v3.2/parcel-point-by-shipping-offer', { shippingOfferCode: code, operationType, postalCode: me.zip, city: me.city, countryIsoCode: 'FR' });
+        return ((res?.content ?? []) as { parcelPoint?: { code?: string } }[]).find((x) => x.parcelPoint?.code)?.parcelPoint?.code ?? null;
+      } catch {
+        return null;
+      }
+    };
+    const perCarrier = await Promise.all(CARRIERS.map(async (c) => {
+      // A relay offer has points where the buyer collects the parcel; a home offer has none.
+      const [arrival, departure] = await Promise.all([near(c.code, 'ARRIVAL'), near(c.code, 'DEPARTURE')]);
+      const kind = arrival ? 'relais' as const : 'domicile' as const;
+      const rows = [];
+      for (const p of PARCELS.slice(0, 3)) {
+        const row = { carrier: c.name, code: c.code, kind, kg: p.weight };
+        const order = (dropOff: boolean) => boxtal!.post('/shipping/v3.1/shipping-order', {
+          shippingOfferCode: c.code,
+          labelType: 'PDF_A4',
+          shipment: {
+            externalId: `compare-${c.code}-${p.weight}kg`,
+            packages: [{ type: 'PARCEL', weight: p.weight, length: p.length, width: p.width, height: p.height, value: { value: 10, currency: 'EUR' }, content }],
+            fromAddress: { type: 'RESIDENTIAL', contact, location },
+            toAddress: { type: 'RESIDENTIAL', contact, location },
+            ...(arrival ? { pickupPointCode: arrival } : {}),
+            ...(dropOff && departure ? { dropOffPointCode: departure } : {}),
+          },
+        });
+        try {
+          let res;
+          try {
+            res = await order(false);
+          } catch (e) {
+            // Some offers want the point where the seller drops the parcel off.
+            if (!(departure && e instanceof BoxtalError && /drop/i.test(JSON.stringify(e.body ?? '')))) throw e;
+            res = await order(true);
+          }
+          const id = res?.content?.id as string | undefined;
+          if (id) await boxtal!.del?.(`/shipping/v3.1/shipping-order/${encodeURIComponent(id)}`).catch((e) => console.error('compare cancel', id, e));
+          const ht = Number(res?.content?.deliveryPriceExclTax?.value);
+          if (res?.content?.deliveryPriceExclTax?.value == null || !Number.isFinite(ht)) { rows.push({ ...row, error: "Boxtal n'a pas donné de prix" }); continue; }
+          const ttc = round2(ht * 1.2);
+          rows.push({ ...row, boxtalHt: ht, boxtalTtc: ttc, price: pimouPrice(ttc) });
+        } catch (e) {
+          console.error('compare', c.code, p.weight, e);
+          rows.push({ ...row, error: e instanceof BoxtalError ? `Boxtal : erreur ${e.status} ${JSON.stringify(e.body ?? '').slice(0, 160)}` : 'Erreur' });
+          // Unknown to Boxtal, or not for this kind of parcel: the other sizes won't do better.
+          break;
+        }
+      }
+      return rows;
+    }));
+    return { rows: perCarrier.flat() };
+  }
+
+  /**
    * The seller's part (price less commission) goes to their porte-monnaie, where it stays locked until the buyer
    * confirms reception (heldOf): Pimou's own balance then only holds Pimou's money (commission and shipping). What the
    * buyer paid by card is sent from that payment (available when it is); what they paid from their own porte-monnaie,
@@ -1224,6 +1312,8 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
           return reply(await parcelPoints(body));
         case 'price-check':
           return reply(await priceCheck(user));
+        case 'carrier-compare':
+          return reply(await compareCarriers(user));
         case 'label':
           return reply(await labelLink(user, body.orderId));
         case 'create-label':
@@ -1264,7 +1354,7 @@ export function makeHandler(stripe: Stripe, admin: SupabaseClient, sendMail: Sen
           : `Boxtal (test) : erreur ${e.status} ${JSON.stringify(e.body ?? '').slice(0, 300)}` }, 500);
       }
       const what = action === 'parcel-points' ? 'La recherche de points relais' : action === 'label' || action === 'tracking' ? 'La demande au transporteur'
-        : action === 'price-check' ? 'La vérification des prix' : action === 'wallet' || action === 'withdraw' ? 'Le porte-monnaie'
+        : action === 'price-check' || action === 'carrier-compare' ? 'La vérification des prix' : action === 'wallet' || action === 'withdraw' ? 'Le porte-monnaie'
         : action === 'cancel-sale' || action === 'cancel-late' ? "L'annulation" : 'Le paiement';
       return reply({ error: `${what} n'a pas pu aboutir, réessaie dans un instant.` }, 500);
     }
